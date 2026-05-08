@@ -1,12 +1,3 @@
-"""
-body_detection.py - Real-time body detection with gesture recognition
-                    Presses arrow keys so you can play Subway Surfers!
-Compatible with mediapipe 0.10.30+ and Python 3.13
-
-Installation:
-    pip install mediapipe opencv-python pynput
-"""
-
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
@@ -52,26 +43,33 @@ POSE_CONNECTIONS = [
 
 # ── Gesture detection state ─────────────────────────────────────────────────
 class GestureDetector:
-    def __init__(self, history_len=10):
-        self.hip_y_history   = []   # normalized Y of hip midpoint
-        self.shoulder_y_history = [] # normalized Y of shoulder midpoint
-        self.history_len = history_len
+    def __init__(self, history_len=5):
+        self.hip_y_history      = []
+        self.shoulder_y_history = []
+        self.history_len        = history_len
 
         # Calibration baseline (set after first N frames)
-        self.baseline_hip_y       = None
-        self.baseline_shoulder_y  = None
-        self.calibration_frames   = 30
-        self.frame_count          = 0
+        self.baseline_hip_y      = None
+        self.baseline_shoulder_y = None
+        self.calibration_frames  = 12
+        self.frame_count         = 0
 
         # Current gesture label and display timer
-        self.gesture      = None
-        self.gesture_time = 0.0
-        self.display_duration = 1.2  # seconds to keep label on screen
+        self.gesture          = None
+        self.gesture_time     = 0.0
+        self.display_duration = 0.6
 
         # Cooldown: prevent firing the same key repeatedly while pose is held
-        self.last_fired      = None   # gesture that was last sent as a keypress
+        self.last_fired      = None
         self.last_fired_time = 0.0
-        self.cooldown        = 1.0    # seconds before same gesture can fire again
+        self.cooldown        = 0.35
+
+        # FIX 1: suppress CROUCH for this many seconds after a JUMP fires
+        self.last_jump_time         = 0.0
+        self.post_jump_crouch_delay = 0.75      # seconds to ignore crouch after jump
+
+        # FIX 2: lean hysteresis — must return to neutral before re-firing
+        self.lean_state = None                  # None | "LEFT" | "RIGHT"
 
     def update(self, landmarks):
         """Feed new landmarks and return (display_gesture, should_fire).
@@ -112,49 +110,64 @@ class GestureDetector:
         if self.baseline_hip_y is None:
             return None, False  # still calibrating
 
-        # Slowly drift baseline toward current position (when no gesture is active)
-        # This prevents getting stuck on JUMP/CROUCH if the person shifts position
+        # Slowly drift baseline toward current position
         drift_rate = 0.02
-        self.baseline_hip_y     += (hip_y     - self.baseline_hip_y)     * drift_rate
+        self.baseline_hip_y      += (hip_y      - self.baseline_hip_y)      * drift_rate
         self.baseline_shoulder_y += (shoulder_y - self.baseline_shoulder_y) * drift_rate
 
-        detected = self._classify(hip_y, shoulder_y, hip_x, shoulder_x)
+        detected = self._classify(hip_y, shoulder_y, hip_x, shoulder_x, now)
 
         should_fire = False
         if detected:
             self.gesture      = detected
             self.gesture_time = now
-            # Fire a keypress only if cooldown has passed (avoids holding the key)
             if detected != self.last_fired or (now - self.last_fired_time) > self.cooldown:
                 should_fire          = True
                 self.last_fired      = detected
                 self.last_fired_time = now
+                # FIX 1: record the time a jump was actually fired
+                if detected == "JUMP":
+                    self.last_jump_time = now
 
         display = self.gesture if now - self.gesture_time < self.display_duration else None
         if display is None:
             self.gesture = None
         return display, should_fire
 
-    def _classify(self, hip_y, shoulder_y, hip_x, shoulder_x):
-        # --- JUMP: less sensitive (needs a bigger leap) ---
+    def _classify(self, hip_y, shoulder_y, hip_x, shoulder_x, now):
+        # --- JUMP ---
         jump_thresh = 0.13
         if (self.baseline_hip_y - hip_y) > jump_thresh:
+            self.lean_state = None          # reset lean while airborne
             return "JUMP"
 
-        # --- CROUCH: slightly less sensitive ---
+        # --- CROUCH ---
+        # FIX 1: ignore crouch during the descent/landing window after a jump
         crouch_thresh = 0.07
         if (hip_y - self.baseline_hip_y) > crouch_thresh:
-            return "CROUCH"
+            if (now - self.last_jump_time) > self.post_jump_crouch_delay:
+                self.lean_state = None
+                return "CROUCH"
+            return None                     # still in post-jump window — skip
 
-        # --- LEAN RIGHT / LEAN LEFT: more sensitive (small tilt triggers it) ---
+        # --- LEAN RIGHT / LEFT ---
+        # FIX 2: hysteresis — emit a direction only when transitioning INTO it;
+        #         clear lean_state when the body returns to neutral.
         lean_thresh = 0.025
         dx = shoulder_x - hip_x
         if dx > lean_thresh:
-            return "RIGHT"
-        if dx < -lean_thresh:
-            return "LEFT"
-
-        return None
+            if self.lean_state != "RIGHT":  # just entered right-lean zone
+                self.lean_state = "RIGHT"
+                return "RIGHT"
+            return None                     # already leaning right — don't repeat
+        elif dx < -lean_thresh:
+            if self.lean_state != "LEFT":   # just entered left-lean zone
+                self.lean_state = "LEFT"
+                return "LEFT"
+            return None                     # already leaning left — don't repeat
+        else:
+            self.lean_state = None          # back in neutral — ready to fire again
+            return None
 
 
 def download_model():
@@ -192,7 +205,6 @@ def draw_bbox(frame, landmarks, h, w):
 
 # ── Arrow drawing helpers ───────────────────────────────────────────────────
 def draw_arrow_up(frame, cx, cy, size=40, color=(0,255,200), thickness=4):
-    """Draw an upward-pointing arrow centered at (cx, cy)."""
     pts = [
         (cx,            cy - size),
         (cx - size//2,  cy),
@@ -206,7 +218,6 @@ def draw_arrow_up(frame, cx, cy, size=40, color=(0,255,200), thickness=4):
 
 
 def draw_arrow_down(frame, cx, cy, size=40, color=(0,200,255), thickness=4):
-    """Draw a downward-pointing arrow centered at (cx, cy)."""
     pts = [
         (cx,            cy + size),
         (cx - size//2,  cy),
@@ -220,7 +231,6 @@ def draw_arrow_down(frame, cx, cy, size=40, color=(0,200,255), thickness=4):
 
 
 def draw_arrow_left(frame, cx, cy, size=40, color=(255,180,0), thickness=4):
-    """Draw a left-pointing arrow centered at (cx, cy)."""
     pts = [
         (cx - size,     cy),
         (cx,            cy - size//2),
@@ -234,7 +244,6 @@ def draw_arrow_left(frame, cx, cy, size=40, color=(255,180,0), thickness=4):
 
 
 def draw_arrow_right(frame, cx, cy, size=40, color=(255,80,180), thickness=4):
-    """Draw a right-pointing arrow centered at (cx, cy)."""
     pts = [
         (cx + size,     cy),
         (cx,            cy - size//2),
@@ -253,7 +262,6 @@ def __pts_to_np(pts):
 
 
 GESTURE_CONFIG = {
-    #  label    display_text   arrow_fn         text_color
     "JUMP":   ("JUMP",   draw_arrow_up,    (0, 255, 200)),
     "CROUCH": ("CROUCH", draw_arrow_down,  (0, 200, 255)),
     "LEFT":   ("LEFT",   draw_arrow_left,  (255, 180, 0)),
@@ -266,28 +274,23 @@ def draw_gesture_overlay(frame, gesture, h, w):
         return
     label, arrow_fn, color = GESTURE_CONFIG[gesture]
 
-    # Semi-transparent banner across the middle
     overlay = frame.copy()
     banner_h = 90
     cy = h // 2
     cv2.rectangle(overlay, (0, cy - banner_h//2), (w, cy + banner_h//2), (0,0,0), -1)
     cv2.addWeighted(overlay, 0.5, frame, 0.5, 0, frame)
 
-    # Arrow icon on the left
     arrow_fn(frame, 80, cy, size=35, color=color)
 
-    # Label text centered
     font       = cv2.FONT_HERSHEY_DUPLEX
     font_scale = 2.2
     thickness  = 4
     (tw, th), _ = cv2.getTextSize(label, font, font_scale, thickness)
     tx = (w - tw) // 2
     ty = cy + th // 2
-    # Drop-shadow
     cv2.putText(frame, label, (tx+3, ty+3), font, font_scale, (0,0,0), thickness+2)
     cv2.putText(frame, label, (tx, ty),     font, font_scale, color,   thickness)
 
-    # Arrow icon on the right (mirrored)
     arrow_fn(frame, w - 80, cy, size=35, color=color)
 
 
@@ -336,13 +339,13 @@ def main():
         print("No active camera found.")
         return
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT,  720)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     print("Step 4: Creating PoseLandmarker (this may take a few seconds)...")
     print("Camera running - press Q to quit")
 
     prev_time = time.time()
-    detector  = GestureDetector(history_len=10)
+    detector  = GestureDetector(history_len=5)
 
     with vision.PoseLandmarker.create_from_options(opts) as landmarker:
         print("Step 5: Model loaded! Starting camera capture...")
